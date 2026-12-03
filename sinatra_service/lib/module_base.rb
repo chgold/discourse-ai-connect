@@ -78,7 +78,9 @@ module AiConnect
       @tools.values.select do |tool|
         ModuleBase.scope_grants?(scope, tool[:required_scope])
       end.map do |tool|
-        entry = { name: tool[:name], description: tool[:description], input_schema: tool[:input_schema] }
+        # 1.2.11 (G2): what a caller needs, so a consumer can tell read from write tools before calling.
+        entry = { name: tool[:name], description: tool[:description], input_schema: tool[:input_schema],
+                  required_scope: tool[:required_scope], read_only: tool[:required_scope].to_s == 'read' }
         if tool[:confirmation] && defined?(AiConnect::Confirmation)
           entry[:confirmation] = AiConnect::Confirmation.mode(tool)
           entry[:risk] = AiConnect::Confirmation.risk(tool)
@@ -88,6 +90,38 @@ module AiConnect
         end
         entry
       end
+    end
+
+    # 1.2.11 (G3): one page of a topic's posts, read beyond the first page of the post stream.
+    # +topic+ is the /t/{id}.json answer (made as the acting user); its post_stream.stream lists every post
+    # id that user may see, oldest first. The page is loaded with /t/{id}/posts.json?post_ids[]=... — the same
+    # call Discourse's own topic view uses when scrolling — again as the acting user (Guardian applies).
+    # Returns { posts: [...raw posts in stream order], total:, offset:, next_offset: }.
+    def topic_posts_page(topic, offset, limit)
+      stream = Array(topic.dig('post_stream', 'stream'))
+      loaded = Array(topic.dig('post_stream', 'posts'))
+      stream = loaded.map { |p| p['id'] } if stream.empty?
+      offset = [offset.to_i, 0].max
+      limit = limit.to_i
+      limit = 20 if limit <= 0
+      limit = 100 if limit > 100
+      ids = stream.slice(offset, limit) || []
+      by_id = loaded.each_with_object({}) { |p, h| h[p['id']] = p }
+      missing = ids.reject { |id| by_id.key?(id) }
+      missing.each_slice(50) do |chunk|
+        query = chunk.map { |id| "post_ids[]=#{id.to_i}" }.join('&')
+        more = DiscourseApi.get("/t/#{topic['id'].to_i}/posts.json?#{query}")
+        Array(more.dig('post_stream', 'posts')).each { |p| by_id[p['id']] = p }
+      end
+      nxt = offset + ids.length
+      { posts: ids.map { |id| by_id[id] }.compact, total: stream.length, offset: offset,
+        next_offset: nxt < stream.length ? nxt : nil }
+    end
+
+    # 1.2.11 (G5): private messages are flagged on every topic answer, so a consumer can refuse to forward them.
+    def self.pm_fields(topic)
+      archetype = topic['archetype'] || 'regular'
+      { archetype: archetype, is_private_message: archetype == 'private_message' }
     end
 
     # Optional hook: return an array of brief-metric definitions this module

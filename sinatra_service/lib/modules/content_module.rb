@@ -287,27 +287,24 @@ module AiConnect
           last_posted_at: result['last_posted_at'],
           closed: result['closed'],
           archived: result['archived']
-        }
+        }.merge(ModuleBase.pm_fields(result))
       end
 
       def execute_getTopicPostsRange(params, _context)
         result = DiscourseApi.get("/t/#{params[:topic_id]}.json")
         return { error: 'not_found', message: 'Topic not found' } if result['error_type']
 
-        posts = result.dig('post_stream', 'posts') || []
-        offset = [params[:offset].to_i, 0].max
-        limit = params[:limit].to_i
-        limit = 20 if limit <= 0
-        limit = 100 if limit > 100
-
+        # 1.2.11 (G3): page through the whole post stream (before, only the first ~20 loaded posts were sliced).
+        page = topic_posts_page(result, params[:offset], params[:limit])
         {
           topic_id: result['id'],
           title: result['title'],
           total_posts: result['posts_count'],
-          offset: offset,
-          returned: posts.slice(offset, limit)&.length || 0,
-          posts: (posts.slice(offset, limit) || []).map { |p| format_post(p) }
-        }
+          offset: page[:offset],
+          next_offset: page[:next_offset],
+          returned: page[:posts].length,
+          posts: page[:posts].map { |p| format_post(p) }
+        }.merge(ModuleBase.pm_fields(result))
       end
 
       def execute_getPostRevisions(params, _context)
@@ -356,9 +353,12 @@ module AiConnect
         path += "&page=#{page}" if page
 
         result = DiscourseApi.get(path)
+        topics = (result['topics'] || []).map { |t| format_topic(t) }
+        pm_topic = topics.each_with_object({}) { |t, h| h[t[:id]] = t[:is_private_message] }
         {
-          topics: (result['topics'] || []).map { |t| format_topic(t) },
-          posts: (result['posts'] || []).map { |p| format_post(p) }
+          topics: topics,
+          # 1.2.11 (G5): a post found in a private message says so (its topic is in the same answer).
+          posts: (result['posts'] || []).map { |p| format_post(p).merge(is_private_message: pm_topic[p['topic_id']] == true) }
         }
       end
 
@@ -401,7 +401,7 @@ module AiConnect
           tags: topic['tags'] || [],
           created_at: topic['created_at'],
           last_posted_at: topic['last_posted_at']
-        }
+        }.merge(ModuleBase.pm_fields(topic))
       end
 
       def format_post(post)
@@ -409,6 +409,7 @@ module AiConnect
           id: post['id'],
           topic_id: post['topic_id'],
           username: post['username'],
+          post_number: post['post_number'],
           created_at: post['created_at'],
           cooked: post['cooked'],
           blurb: post['blurb']

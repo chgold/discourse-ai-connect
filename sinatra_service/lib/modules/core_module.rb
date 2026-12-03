@@ -16,10 +16,14 @@ module AiConnect
         }
 
         register_tool :getTopic, {
-          description: 'Get a topic with all its posts',
-          input_schema: { type: 'object', required: ['topic_id'], properties: { topic_id: { type: 'integer' } } },
+          description: 'Get a topic and its posts, oldest first, one page at a time (offset = index of the first post, ' \
+                       'limit 1-100, default 20). The answer gives posts_count, next_offset and is_private_message.',
+          input_schema: { type: 'object', required: ['topic_id'],
+                          properties: { topic_id: { type: 'integer' },
+                                        offset: { type: 'integer', description: 'Index of the first post (0 = opening post). Default 0.' },
+                                        limit: { type: 'integer', description: 'Posts per page, 1-100. Default 20.' } } },
           required_scope: 'read',
-          validation_schema: { required: { topic_id: :integer }, optional: {} }
+          validation_schema: { required: { topic_id: :integer }, optional: { offset: :integer, limit: :integer } }
         }
 
         register_tool :getPost, {
@@ -114,19 +118,26 @@ module AiConnect
 
       def execute_searchTopics(params, _context)
         result = DiscourseApi.get("/search.json?q=#{URI.encode_www_form_component(params[:query])}&page=#{params[:page] || 1}")
-        (result['topics'] || []).map { |t| { id: t['id'], title: t['title'], slug: t['slug'], posts_count: t['posts_count'] } }
+        (result['topics'] || []).map do |t|
+          { id: t['id'], title: t['title'], slug: t['slug'], posts_count: t['posts_count'] }.merge(ModuleBase.pm_fields(t))
+        end
       end
 
       def execute_getTopic(params, _context)
         result = DiscourseApi.get("/t/#{params[:topic_id]}.json")
         return { error: 'not_found' } if result['error_type']
 
+        page = topic_posts_page(result, params[:offset], params[:limit])
         {
           id: result['id'],
           title: result['title'],
           posts_count: result['posts_count'],
-          posts: (result.dig('post_stream', 'posts') || []).map { |p| { id: p['id'], cooked: p['cooked'], username: p['username'] } }
-        }
+          offset: page[:offset],
+          next_offset: page[:next_offset],
+          posts: page[:posts].map do |p|
+            { id: p['id'], post_number: p['post_number'], created_at: p['created_at'], cooked: p['cooked'], username: p['username'] }
+          end
+        }.merge(ModuleBase.pm_fields(result))
       end
 
       def execute_getPost(params, _context)

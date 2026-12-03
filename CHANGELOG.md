@@ -4,6 +4,20 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows
 [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.11] - unreleased (built 2026-12-03)
+
+Gaps found while building the Goldnat AI Assistant for Discourse (AgentLog WORK-DISCOURSE-CORE-GAPS-FROM-ASSISTANT-2026-12-03).
+
+### Added
+- **Long topics can be read in full (G3).** `getTopic` takes optional `offset` / `limit` (1-100, default 20) and answers `next_offset`; `getTopicPostsRange` now pages through the topic's whole post stream. Posts beyond the first page are loaded with `/t/{id}/posts.json?post_ids[]=` — the call Discourse's own topic view makes when scrolling — as the acting user, so Guardian applies. Before, both read only the first page (~20 posts) and an offset past it returned nothing.
+- **Post numbers and dates (G4).** `getTopic` posts and search / range posts carry `post_number` and `created_at`.
+- **Private messages are flagged (G5).** `getTopic`, `getTopicSummary`, `getTopicPostsRange`, topic lists and search results carry `archetype` and `is_private_message`; posts in search results carry `is_private_message` from their topic.
+- **Manifest: `required_scope` and `read_only` per tool (G2)**, so a consumer can tell read from write tools before calling.
+
+### Not changed in this version (needs a decision)
+- **G1 internal call-as gateway** (proxy secret + Discourse uid, no user-visible tokens) would be a new impersonation channel into the bridge — needs a security design and the owner's decision.
+- **G6** (tools ran as the system user in 1.2.0) is fixed since 1.2.4; it reaches sites when a version ≥ 1.2.4 is released.
+
 ## [1.2.10] - unreleased
 
 ### Changed
