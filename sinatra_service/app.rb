@@ -27,7 +27,7 @@ require_relative 'middleware/auth'
 require_relative 'middleware/rate_limit'
 
 class DiscourseAiConnect < Sinatra::Base
-  PLUGIN_VERSION = '1.2.11'
+  PLUGIN_VERSION = '1.2.12'
 
   LOGGER = Logger.new($stdout)
   LOGGER.progname = 'DiscourseAiConnect'
@@ -69,14 +69,64 @@ class DiscourseAiConnect < Sinatra::Base
     unless %w[127.0.0.1 localhost ::1].include?(settings.bind.to_s)
       LOGGER.warn("SECURITY: sidecar bound to #{settings.bind} — keep it reachable only by the Discourse host.")
     end
+  end
 
+  # 1.2.12 (licence audit #7): the module registry is built for one licence verdict. The licence is
+  # checked again every 24 h (1 h after an outage) by a background thread and, on demand, by the first
+  # request after the next check is due; when the verdict changes the registry is rebuilt, so a
+  # revoked or expired licence drops the Pro tools without a restart.
+  LICENCE_MUTEX = Mutex.new
+
+  def self.build_registry
     registry = AiConnect::ModuleRegistry.new
     registry.register(AiConnect::Modules::CoreModule.new, key: 'core')
     registry.register(AiConnect::Modules::ContentModule.new, key: 'content')
     registry.register(AiConnect::Modules::CommunityModule.new, key: 'community')
     AiConnect::ProLoader.load(registry)
     AiConnect::ModuleRegistry.run_init_callbacks(registry)
-    set :module_registry, registry
+    registry
+  end
+
+  # Resolve the edition now; rebuild the registry when it differs from the one in use. Returns true on a change.
+  def self.licence_recheck!
+    edition = AiConnect::ProLoader.edition
+    changed = edition != @licence_edition || !settings.respond_to?(:module_registry)
+    @licence_edition = edition
+    set :module_registry, build_registry if changed
+    delay_ms = begin
+      AiConnect::LicenseClient.next_check_delay_ms
+    rescue StandardError
+      AiConnect::LicenseClient::CACHE_TTL_MS
+    end
+    @licence_next_check_at = Time.now + (delay_ms / 1000.0)
+    changed
+  end
+
+  def self.licence_edition
+    @licence_edition
+  end
+
+  def self.licence_next_check_at
+    @licence_next_check_at
+  end
+
+  # Cheap when not due (one time comparison); only one thread re-checks at a time.
+  def self.licence_recheck_if_due
+    return false if @licence_next_check_at && Time.now < @licence_next_check_at
+    return false unless LICENCE_MUTEX.try_lock
+
+    begin
+      licence_recheck!
+    ensure
+      LICENCE_MUTEX.unlock
+    end
+  rescue StandardError => e
+    LOGGER.warn("licence re-check failed: #{e.class}")
+    false
+  end
+
+  configure do
+    licence_recheck! # first verdict + registry at start-up
   end
 
   configure :production, :development do
@@ -92,9 +142,19 @@ class DiscourseAiConnect < Sinatra::Base
         DB.run_cleanup rescue nil if DB.should_run_cleanup?
       end
     end
+
+    # 1.2.12: licence re-check timer (a background thread never keeps the process alive).
+    Thread.new do
+      loop do
+        due = licence_next_check_at
+        sleep(due ? [due - Time.now, 60].max : 3600)
+        licence_recheck_if_due
+      end
+    end
   end
 
   before do
+    self.class.licence_recheck_if_due # 1.2.12: on demand when the next licence check is due
     request.env['ai_connect.trusted_proxy'] = trusted_proxy?
     origin = request.env['HTTP_ORIGIN']
     allowed = self.class.allowed_origins

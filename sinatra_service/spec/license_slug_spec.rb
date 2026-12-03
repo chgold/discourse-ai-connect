@@ -13,8 +13,9 @@ RSpec.describe AiConnect::LicenseClient do
     expect(described_class.grants_pro(nil)).to be false
   end
 
-  it 'keeps the fail-open verdict for a network blip' do
-    expect(described_class.grants_pro('status' => 'error_cached')).to be true
+  it 'no longer honours the old blind error_cached verdict (1.2.12)' do
+    expect(described_class.grants_pro('status' => 'error_cached')).to be false
+    expect(described_class.grants_pro('valid' => true, 'status' => 'error_cached')).to be false
   end
 end
 

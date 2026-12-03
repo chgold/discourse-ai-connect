@@ -39,10 +39,9 @@ module AiConnect
       b.include?('*') || b.include?(bundle)
     end
 
+    # 1.2.12: AICONNECT_EDITION=pro counts only on our test servers (AICONNECT_TEST_SERVER=1, process env);
+    # any other value is ignored and the licence decides (LicenseClient applies the same rule).
     def self.edition
-      env = (ENV['AICONNECT_EDITION'] || '').downcase
-      return env unless env.empty?
-
       require_relative 'license_client'
       AiConnect::LicenseClient.resolve_edition
     rescue StandardError

@@ -4,6 +4,15 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows
 [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.12] - unreleased (built 2026-12-03)
+
+Licence hardening (licence audit findings #3/#5/#7, AgentLog RESEARCH-LICENCE-BYPASS-AUDIT-2026-12-03; same rules as Moodle core 2.2.15 and NodeBB 1.0.28).
+
+### Security
+- **Bounded fail-open (#3).** Pro needs a licence the licence server confirmed for this product (`discourse-moderator-ai-connect`). When the server cannot be reached (network error, non-2xx, empty or non-JSON answer), Pro stays on only if the same key was confirmed for this product within the last 72 hours; `AICONNECT_LICENSE_GRACE_HOURS` can lower the window (0 = off), never raise it. The cached verdict is bound to sha256(key); a definitive "no" (invalid, expired, other product) ends the grace at once. The old blind `error_cached` verdict is no longer honoured, so a made-up key never unlocks Pro. After an outage the server is asked again after 1 hour.
+- **Test-server override (#5).** `AICONNECT_EDITION=pro` counts only together with `AICONNECT_TEST_SERVER=1` (process environment only); any other value is ignored and the licence decides.
+- **Periodic re-check (#7).** The licence is checked again every 24 hours (1 hour after an outage) by a background thread and by the first request after a check is due; when the verdict changes the tool registry is rebuilt, so a revoked or expired licence drops the Pro tools without a restart.
+
 ## [1.2.11] - unreleased (built 2026-12-03)
 
 Gaps found while building the Goldnat AI Assistant for Discourse (AgentLog WORK-DISCOURSE-CORE-GAPS-FROM-ASSISTANT-2026-12-03).
