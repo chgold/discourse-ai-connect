@@ -27,7 +27,7 @@ require_relative 'middleware/auth'
 require_relative 'middleware/rate_limit'
 
 class DiscourseAiConnect < Sinatra::Base
-  PLUGIN_VERSION = '1.2.12'
+  PLUGIN_VERSION = '1.3.0'
 
   LOGGER = Logger.new($stdout)
   LOGGER.progname = 'DiscourseAiConnect'
@@ -53,6 +53,9 @@ class DiscourseAiConnect < Sinatra::Base
   end
 
   PROXY_SECRET_HEADER = 'HTTP_X_AI_CONNECT_PROXY_SECRET'
+  # Request headers of confirmation v2 (1.3.0): runtime signature, inline decision, grant token.
+  SERVIO_HEADERS = %w[X-Servio-Runtime X-Servio-Runtime-Kid X-Servio-Runtime-Ts X-Servio-Runtime-Nonce X-Servio-Runtime-Sig
+                      X-Servio-Confirm-Secret X-Servio-Confirm-Decision X-Servio-Remember X-Servio-Grant].freeze
 
   def self.proxy_secret
     ENV.fetch('AI_CONNECT_PROXY_SECRET', '').to_s
@@ -139,7 +142,10 @@ class DiscourseAiConnect < Sinatra::Base
     Thread.new do
       loop do
         sleep 3600 # wake every hour; DB.should_run_cleanup? guards the 24 h window
-        DB.run_cleanup rescue nil if DB.should_run_cleanup?
+        if DB.should_run_cleanup?
+          DB.run_cleanup rescue nil
+          ConfirmationStore.cleanup! rescue nil # 1.3.0: old events, grant codes, runtime nonces
+        end
       end
     end
 
@@ -169,11 +175,26 @@ class DiscourseAiConnect < Sinatra::Base
     elsif self.class.allow_any_origin?
       response.headers['Access-Control-Allow-Origin'] = '*'
     end
-    response.headers['Access-Control-Allow-Headers'] = 'Authorization, Content-Type, X-Discourse-Uid'
+    response.headers['Access-Control-Allow-Headers'] = 'Authorization, Content-Type, X-Discourse-Uid, ' + SERVIO_HEADERS.join(', ')
+    response.headers['Access-Control-Expose-Headers'] = 'X-Servio-Confirm-Secret, X-Servio-Grant, X-Servio-Grant-Expires, X-Servio-Grant-Status'
     response.headers['Access-Control-Allow-Credentials'] = 'true' if origin && allowed.include?(origin)
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['Referrer-Policy'] = 'no-referrer'
     content_type :json
+  end
+
+  # 1.3.0: pages proxied by Discourse carry the site context (settings + the member's rights / time zone) in a header,
+  # trusted only with the proxy secret; notifications raised there go back to Discourse in a response header.
+  before '/api/ai-connect/confirmations/*' do
+    Thread.current[:ai_connect_site_ctx] = provided_site_context
+    Thread.current[:ai_connect_notify_sink] = []
+  end
+
+  after '/api/ai-connect/confirmations/*' do
+    sink = Thread.current[:ai_connect_notify_sink]
+    response.headers['X-AI-Connect-Notify'] = Base64.strict_encode64(JSON.generate(sink.first(20))) if sink.is_a?(Array) && !sink.empty?
+    Thread.current[:ai_connect_site_ctx] = nil
+    Thread.current[:ai_connect_notify_sink] = nil
   end
 
   options '*' do
@@ -205,13 +226,27 @@ class DiscourseAiConnect < Sinatra::Base
   get '/api/aiconnect-tools' do
     tool_name = params['name'] || params['tool']
     halt 400, json_error('missing_tool_name') unless tool_name
+    if signed_request? # 1.3.0: see POST
+      args = params['arguments'] ? (JSON.parse(params['arguments']) rescue {}) : params.to_h.reject { |k, _| %w[name tool].include?(k.to_s) }
+      return run_tool(tool_name.to_s, args.is_a?(Hash) ? args : {}, '', method: :get)
+    end
     alias_redirect("/api/ai-connect/v1/tools/#{tool_name}?#{request.query_string}", 307)
   end
 
   post '/api/aiconnect-tools' do
-    tool_name = params['name'] || params['tool'] || (JSON.parse(request.body.read)['name'] rescue nil)
+    body_str = request.body.read
     request.body.rewind
+    json_body = parse_json(body_str)
+    json_body = {} unless json_body.is_a?(Hash)
+    tool_name = params['name'] || params['tool'] || json_body['name'] || json_body['tool']
     halt 400, json_error('missing_tool_name') unless tool_name
+    # 1.3.0: a runtime-signed call is answered here — its signature covers THIS path and its nonce is single use,
+    # so a redirect would turn it into an unsigned call.
+    if signed_request?
+      args = json_body['arguments'].is_a?(Hash) ? json_body['arguments'].dup : json_body.reject { |k, _| %w[name tool].include?(k) }
+      %w[confirmation_id confirmation_new].each { |k| args[k] = json_body[k] if json_body.key?(k) && !args.key?(k) }
+      return run_tool(tool_name.to_s, args, body_str, method: :post)
+    end
     alias_redirect("/api/ai-connect/v1/tools/#{tool_name}?#{request.query_string}", 307)
   end
 
@@ -481,60 +516,25 @@ class DiscourseAiConnect < Sinatra::Base
   # ---------------------------------------------------------------------------
 
   get '/api/ai-connect/v1/tools/:tool_name' do |tool_name|
-    auth = AuthMiddleware.require_bearer(request)
-    halt 401, auth.to_json if auth[:error]
-
-    halt 403, json_error('user_blocked', message: 'User is blocked from API access') if DB.user_blocked?(auth[:uid])
-
-    required_scope = settings.module_registry.tool_required_scope(tool_name)
-    halt 404, json_error('tool_not_found') if required_scope.nil?
-    halt 405, json_error('method_not_allowed', message: 'This tool requires POST') unless required_scope == 'read'
-    require_tool_scope!(auth, required_scope)
-
-    rate_check = RateLimitMiddleware.check_tool(auth[:token])
-    halt 429, json_error('rate_limit_exceeded', window: rate_check[:window]) if rate_check[:limited]
-
     excluded = %w[tool_name splat captures]
     args = if params['arguments']
       begin; JSON.parse(params['arguments']); rescue JSON::ParserError; {}; end
     else
       params.to_h.reject { |k, _| excluded.include?(k.to_s) }
     end
-
-    result = execute_as_owner(tool_name, args, auth)
-    has_error = result.is_a?(Hash) && result.key?(:error)
-    status tool_error_status(result[:error]) if has_error
-    { success: !has_error, data: result }.to_json
+    run_tool(tool_name, args.is_a?(Hash) ? args : {}, '', method: :get)
   end
 
   post '/api/ai-connect/v1/tools/:tool_name' do |tool_name|
-    auth = AuthMiddleware.require_bearer(request)
-    halt 401, auth.to_json if auth[:error]
-
-    halt 403, json_error('user_blocked', message: 'User is blocked from API access') if DB.user_blocked?(auth[:uid])
-
-    required_scope = settings.module_registry.tool_required_scope(tool_name)
-    halt 404, { success: false, data: { error: 'tool_not_found' } }.to_json if required_scope.nil?
-    require_tool_scope!(auth, required_scope)
-
-    rate_check = RateLimitMiddleware.check_tool(auth[:token])
-    halt 429, json_error('rate_limit_exceeded', window: rate_check[:window]) if rate_check[:limited]
-
     body_str = request.body.read
+    request.body.rewind
     params_json = parse_json(body_str)
     params_json = {} unless params_json.is_a?(Hash)
-    result = execute_as_owner(tool_name, params_json, auth)
-    if result.is_a?(Hash) && result[:error] == 'confirmation_required' && result[:confirmation_envelope]
-      status 202
-      return result[:confirmation_envelope].to_json
-    end
-    has_error = result.is_a?(Hash) && result.key?(:error)
-    status tool_error_status(result[:error]) if has_error
-    { success: !has_error, data: result }.to_json
+    run_tool(tool_name, params_json, body_str, method: :post)
   end
 
   # ---------------------------------------------------------------------------
-  # user-confirm-v1 (1.2.7)
+  # user confirmation (user-confirm-v1 since 1.2.7, v2 since 1.3.0)
   # ---------------------------------------------------------------------------
 
   # Agent: status of a confirmation it asked for (same user only). Reading it never executes anything.
@@ -542,6 +542,7 @@ class DiscourseAiConnect < Sinatra::Base
     auth = AuthMiddleware.require_bearer(request)
     halt 401, auth.to_json if auth[:error]
 
+    headers 'Cache-Control' => 'no-store'
     action = ConfirmationStore.find(id)
     halt 404, { success: false, data: { error: 'confirmation_not_found' } }.to_json if action.nil? || action['uid'] != auth[:uid]
 
@@ -551,39 +552,114 @@ class DiscourseAiConnect < Sinatra::Base
     { success: true, data: AiConnect::Confirmation.status_payload(action) }.to_json
   end
 
-  # Human step — reached ONLY through the Discourse proxy (shared secret + the signed-in user's id).
-  # The Discourse controller refuses API-key / user-API-key / Authorization requests and checks CSRF.
-  get '/api/ai-connect/confirmations/page' do
-    require_trusted_proxy!
-    uid = discourse_uid
-    halt 401, json_error('login_required') unless uid
+  # v2 grants API — Bearer of the member + a valid runtime signature (unsigned → 403 client_not_trusted).
+  # GET: this connection's grants for this member (no secrets). POST: exchange a one-time grant code (PKCE S256).
+  get '/api/ai-connect/grants' do
+    auth = grants_api_auth!
+    sig = AiConnect::RuntimeSignature.verify(request.env, '')
+    { success: true, grants: ConfirmationsController.grants_for_runtime(auth, sig) }.to_json
+  end
 
+  post '/api/ai-connect/grants' do
+    body_str = request.body.read
+    request.body.rewind
+    auth = grants_api_auth!(body_str)
+    sig = AiConnect::RuntimeSignature.verify(request.env, body_str)
+    body = parse_json(body_str)
+    body = {} unless body.is_a?(Hash)
+    code, hdrs, payload = ConfirmationsController.exchange_grant_code(auth, sig, body, settings.module_registry, client_ip)
+    headers hdrs
+    status code
+    payload.to_json
+  end
+
+  post '/api/ai-connect/grants/revoke' do
+    body_str = request.body.read
+    request.body.rewind
+    auth = grants_api_auth!(body_str)
+    sig = AiConnect::RuntimeSignature.verify(request.env, body_str)
+    code, payload = ConfirmationsController.revoke_by_token(auth, sig, request.env['HTTP_X_SERVIO_GRANT'].to_s, client_ip)
+    headers 'Cache-Control' => 'no-store'
+    status code
+    payload.to_json
+  end
+
+  # Human step — reached ONLY through the Discourse proxy (shared secret + the signed-in user's id).
+  # The Discourse controller refuses API-key / user-API-key / Authorization requests and checks CSRF (SEC-23).
+  get '/api/ai-connect/confirmations/page' do
+    uid = page_uid!
     content_type :html
     ConfirmationsController.page(uid, confirmation_page_opts.merge(focus: params['confirmation_id']))
   end
 
   post '/api/ai-connect/confirmations/decide' do
-    require_trusted_proxy!
-    uid = discourse_uid
-    halt 401, json_error('login_required') unless uid
-
+    uid = page_uid!
     content_type :html
-    body = parse_json(request.body.read)
-    body = {} unless body.is_a?(Hash)
-    status_code, html = ConfirmationsController.decide(uid, body, settings.module_registry, confirmation_page_opts)
+    status_code, html = ConfirmationsController.decide(uid, page_body, settings.module_registry, confirmation_page_opts)
     status status_code
     html
   end
 
+  # v1 route name kept (1.2.7 forms); removes a standing grant of this member.
   post '/api/ai-connect/confirmations/autonomy/revoke' do
-    require_trusted_proxy!
-    uid = discourse_uid
-    halt 401, json_error('login_required') unless uid
-
+    uid = page_uid!
     content_type :html
-    body = parse_json(request.body.read)
-    body = {} unless body.is_a?(Hash)
-    ConfirmationsController.revoke_autonomy(uid, body['grant_id'], confirmation_page_opts)
+    ConfirmationsController.revoke_grant(uid, page_body['grant_id'], confirmation_page_opts)
+  end
+
+  get '/api/ai-connect/confirmations/permissions' do
+    uid = page_uid!
+    content_type :html
+    ConfirmationsController.permissions(uid, confirmation_page_opts)
+  end
+
+  post '/api/ai-connect/confirmations/permissions/revoke' do
+    uid = page_uid!
+    content_type :html
+    ConfirmationsController.revoke_grant(uid, page_body['grant_id'], confirmation_page_opts, back: :permissions)
+  end
+
+  post '/api/ai-connect/confirmations/permissions/new' do
+    uid = page_uid!
+    content_type :html
+    status_code, html = ConfirmationsController.new_rule(uid, page_body, settings.module_registry, confirmation_page_opts)
+    status status_code
+    html
+  end
+
+  get '/api/ai-connect/confirmations/grant-request' do
+    uid = page_uid!
+    content_type :html
+    status_code, html = ConfirmationsController.grant_request_page(uid, params.to_h, settings.module_registry, confirmation_page_opts)
+    status status_code
+    html
+  end
+
+  post '/api/ai-connect/confirmations/grant-request' do
+    uid = page_uid!
+    out = ConfirmationsController.grant_request_decide(uid, page_body, settings.module_registry, confirmation_page_opts)
+    headers 'Cache-Control' => 'no-store'
+    redirect out[:redirect], 302 if out[:redirect]
+    content_type :html
+    status out[:status]
+    out[:html]
+  end
+
+  # Administrators' page (Discourse admins only — checked here AND by the Discourse controller).
+  get '/api/ai-connect/confirmations/admin' do
+    uid = page_uid!
+    halt 403, json_error('admin_required') unless page_admin?(uid)
+    content_type :html
+    ConfirmationsController.admin_page(uid, confirmation_page_opts)
+  end
+
+  post '/api/ai-connect/confirmations/admin' do
+    uid = page_uid!
+    halt 403, json_error('admin_required') unless page_admin?(uid)
+    content_type :html
+    status_code, html = ConfirmationsController.admin_action(uid, page_body, confirmation_page_opts)
+    status status_code
+    html
   end
 
   # ---------------------------------------------------------------------------
@@ -645,17 +721,117 @@ class DiscourseAiConnect < Sinatra::Base
 
     # SEC-00: run the tool AS the token owner. Unresolvable owner = 403; there
     # is no fallback to the system user.
-    def execute_as_owner(tool_name, args, auth)
+    def execute_as_owner(tool_name, args, auth, http: nil, response_headers: nil)
       owner = DiscourseUsers.resolve(auth[:uid])
       unless owner
         LOGGER.warn("tool #{tool_name} refused: token owner uid=#{auth[:uid]} could not be resolved")
         halt 403, { success: false, data: { error: 'user_not_permitted',
                                             message: 'Token owner could not be resolved to an active Discourse user' } }.to_json
       end
-      extra = { client_id: auth[:client_id], token_prefix: auth[:token] ? DB.token_prefix(auth[:token]) : nil, ip: client_ip }
+      extra = { client_id: auth[:client_id], token_prefix: auth[:token] ? DB.token_prefix(auth[:token]) : nil, ip: client_ip,
+                http: http, response_headers: response_headers, registry: settings.module_registry }
       DiscourseApi.as_user(owner[:username]) do
         ToolsController.execute(tool_name, args, auth[:uid], auth[:scope], extra: extra)
       end
+    end
+
+    def provided_site_context
+      return nil unless request.env['ai_connect.trusted_proxy'] == true
+
+      raw = request.env['HTTP_X_AI_CONNECT_CONTEXT'].to_s
+      return nil if raw.empty? || raw.bytesize > 16_384
+
+      ctx = JSON.parse(Base64.strict_decode64(raw))
+      ctx.is_a?(Hash) ? ctx : nil
+    rescue ArgumentError, JSON::ParserError
+      nil
+    end
+
+    # Discourse already checked current_user.admin? before proxying; the context it sends says so. Without the
+    # context (an older Discourse plugin) the admin API answers.
+    def page_admin?(uid)
+      u = AiConnect::SiteContext.provided&.dig('user')
+      return u['admin'] == true if u.is_a?(Hash) && u['id'].to_i == uid
+
+      DiscourseUsers.admin?(uid)
+    end
+
+    def signed_request?
+      !request.env['HTTP_X_SERVIO_RUNTIME_SIG'].to_s.empty?
+    end
+
+    # One tool call (GET or POST, direct route or the signed /api/aiconnect-tools alias).
+    # Order: Bearer → user block → tool exists → scope → rate limit → runtime signature → module (validation →
+    # confirmation gate → the tool's own checks, as the token owner).
+    def run_tool(tool_name, args, body_str, method:)
+      auth = AuthMiddleware.require_bearer(request)
+      halt 401, auth.to_json if auth[:error]
+
+      halt 403, json_error('user_blocked', message: 'User is blocked from API access') if DB.user_blocked?(auth[:uid])
+
+      required_scope = settings.module_registry.tool_required_scope(tool_name)
+      halt 404, { success: false, data: { error: 'tool_not_found' } }.to_json if required_scope.nil?
+      halt 405, json_error('method_not_allowed', message: 'This tool requires POST') if method == :get && required_scope != 'read'
+      require_tool_scope!(auth, required_scope)
+
+      rate_check = RateLimitMiddleware.check_tool(auth[:token])
+      halt 429, json_error('rate_limit_exceeded', window: rate_check[:window]) if rate_check[:limited]
+
+      resp = {}
+      result = execute_as_owner(tool_name, args, auth, http: servio_http(auth, body_str), response_headers: resp)
+      headers resp unless resp.empty?
+      if result.is_a?(Hash) && result[:error] == 'confirmation_required' && result[:confirmation_envelope]
+        status 202
+        return result[:confirmation_envelope].to_json
+      end
+      has_error = result.is_a?(Hash) && result.key?(:error)
+      status tool_error_status(result[:error]) if has_error
+      { success: !has_error, data: result }.to_json
+    end
+
+    # The confirmation-v2 request headers + the runtime signature (verified once per request).
+    def servio_http(auth, body_str)
+      env = request.env
+      env['ai_connect.uid'] = auth[:uid]
+      env['ai_connect.client_id'] = auth[:client_id]
+      env['ai_connect.ip'] = client_ip
+      sig = AiConnect::RuntimeSignature.verify(env, body_str.to_s)
+      h = { sig: sig }
+      h[:secret] = env['HTTP_X_SERVIO_CONFIRM_SECRET'] if env.key?('HTTP_X_SERVIO_CONFIRM_SECRET')
+      h[:decision] = env['HTTP_X_SERVIO_CONFIRM_DECISION'] if env.key?('HTTP_X_SERVIO_CONFIRM_DECISION')
+      h[:remember] = env['HTTP_X_SERVIO_REMEMBER'] if env.key?('HTTP_X_SERVIO_REMEMBER')
+      h[:grant] = env['HTTP_X_SERVIO_GRANT'] if env.key?('HTTP_X_SERVIO_GRANT')
+      h
+    end
+
+    # Grants API: a Bearer token (any scope) of the member AND a valid runtime signature.
+    def grants_api_auth!(body_str = '')
+      headers 'Cache-Control' => 'no-store'
+      auth = AuthMiddleware.require_bearer(request)
+      halt 401, auth.to_json if auth[:error]
+      halt 403, json_error('user_blocked') if DB.user_blocked?(auth[:uid])
+
+      env = request.env
+      env['ai_connect.uid'] = auth[:uid]
+      env['ai_connect.client_id'] = auth[:client_id]
+      env['ai_connect.ip'] = client_ip
+      sig = AiConnect::RuntimeSignature.verify(env, body_str.to_s)
+      halt 403, { success: false, error: 'client_not_trusted', code: 'client_not_trusted',
+                  message: 'Only a trusted app that signs its requests may use this endpoint.' }.to_json unless sig[:signed]
+      auth
+    end
+
+    def page_uid!
+      require_trusted_proxy!
+      uid = discourse_uid
+      halt 401, json_error('login_required') unless uid
+      uid
+    end
+
+    def page_body
+      b = parse_json(request.body.read)
+      request.body.rewind
+      b.is_a?(Hash) ? b.merge(params.to_h.reject { |k, _| b.key?(k) }) : params.to_h
     end
 
     # Headers the Discourse proxy adds for the confirmation page (CSRF token of the session, base path, locale).
@@ -693,7 +869,11 @@ class DiscourseAiConnect < Sinatra::Base
       # user-confirm-v1 (1.2.7)
       'confirmation_rejected' => 410, 'confirmation_expired' => 410, 'confirmation_mismatch' => 409,
       'confirmation_not_found' => 404, 'confirmation_unavailable' => 403, 'bridge_update_required' => 501,
-      'user_blocked' => 403, 'token_revoked' => 403, 'user_not_permitted' => 403
+      'user_blocked' => 403, 'token_revoked' => 403, 'user_not_permitted' => 403,
+      # v2 (1.3.0)
+      'confirmation_secret_not_allowed' => 403, 'confirmation_secret_invalid' => 403, 'confirmation_secret_used' => 409,
+      'confirmation_in_progress' => 409, 'confirmation_id_required' => 400, 'invalid_decision' => 400,
+      'execution_failed' => 422
     }.freeze
 
     def tool_error_status(code)

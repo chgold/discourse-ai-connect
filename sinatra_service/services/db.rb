@@ -160,7 +160,7 @@ module DB
       { id: 'perplexity',        name: 'perplexity',        scopes: 'read write delete' },
       { id: 'meta-ai',           name: 'meta-ai',           scopes: 'read write delete' },
       { id: 'deepseek',          name: 'deepseek',          scopes: 'read write delete' },
-      { id: 'goldnat',           name: 'goldnat',           scopes: 'read write delete' },
+      { id: 'goldnat',           name: 'goldnat (goldnat.ai)', scopes: 'read write delete' },
       { id: 'ai-agent-default',  name: 'ai-agent-default',  scopes: 'read write delete' },
     ]
     seeded_clients.each do |c|
@@ -169,6 +169,9 @@ module DB
         [c[:id], c[:name], 'urn:ietf:wg:oauth:2.0:oob', c[:scopes]]
       )
     end
+
+    # 1.3.0: the label members see for goldnat's own client (confirmation pages, notifications).
+    conn.exec("UPDATE ai_clients SET client_name='goldnat (goldnat.ai)' WHERE client_id='goldnat' AND client_name='goldnat'")
 
     # 1.2.10: official callback URLs (Claude, goldnat) on top of OOB — union,
     # idempotent, runs on every start like the seed above (install + upgrade).

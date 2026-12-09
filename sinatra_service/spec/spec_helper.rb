@@ -53,6 +53,11 @@ module DBTestHelpers
     DB.init_schema
     DB.conn.exec('TRUNCATE ai_clients, ai_codes, ai_tokens, ai_rate_limits, ai_connect_token_registry RESTART IDENTITY')
     DB.init_schema
+    # 1.3.0: confirmation v2 state (grants, grant codes, runtime nonces, cached site settings)
+    ConfirmationStore.init_schema
+    DB.conn.exec('TRUNCATE ai_connect_grants, ai_connect_grant_codes, ai_connect_rt_nonce RESTART IDENTITY')
+    DB.conn.exec("DELETE FROM ai_connect_meta WHERE key_name LIKE 'confirm_site_settings' OR key_name LIKE 'rt_keys_%'")
+    AiConnect::SiteContext.reset!
   end
 end
 

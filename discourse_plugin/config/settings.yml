@@ -12,3 +12,36 @@ plugins:
   ai_connect_notify_login:
     default: false
     client: false
+  # ── user confirmation v2 (1.3.0): standing permissions for AI apps ──
+  # Every change is recorded by Discourse in the staff action log (change_site_setting).
+  ai_connect_grants_enabled:
+    default: true
+    client: false
+  ai_connect_grants_kill_switch:
+    default: false
+    client: false
+  ai_connect_grants_category:
+    default: true
+    client: false
+  ai_connect_grants_permanent:
+    default: true
+    client: false
+  ai_connect_grants_never_tools:
+    type: list
+    list_type: simple
+    default: ""
+    client: false
+  ai_connect_trusted_runtimes:
+    type: list
+    list_type: compact
+    default: "goldnat"
+    choices:
+      - goldnat
+    client: false
+  ai_connect_grant_groups:
+    type: group_list
+    list_type: compact
+    default: "1"
+    allow_any: false
+    refresh: true
+    client: false

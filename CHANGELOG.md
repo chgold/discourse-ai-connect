@@ -4,6 +4,34 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows
 [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - unreleased (built 2026-12-09)
+
+User confirmation v2 + signed runtime (CONFIRMATION-FLOW-SPEC §10–§18; same contract as XenForo 1.2.93, WordPress 1.3.0,
+Drupal 1.13.0, Moodle 2.3.0, PrestaShop 1.4.0, Ghost 1.4.0, NodeBB 1.0.30). Details: `docs/confirmation-v2.md`.
+
+### Added
+- **Approve inside the AI app.** A trusted app (goldnat) is recognised only by an Ed25519 signature on each request
+  (servio-runtime-v1: pinned key + refresh from goldnat.ai, ±300 s, single-use nonces in PostgreSQL). It receives a
+  one-time confirmation secret in a response header and can show the member Approve / Decline — the model never sees it.
+- **Standing permissions.** "Approve and remember" for one hour, until the end of today (member's time zone), this
+  conversation or until removed; for this action or all hard-to-undo actions (never a money action by category).
+  Grant tokens only for signed calls; grant request page (Allow / Don't allow, PKCE) + signed exchange / list / revoke.
+- **Pages** in Discourse: AI actions (remember controls, "also approve the other waiting requests"), My AI agents'
+  permissions (list, remove, new rule, history), the grant request, and an administrators' page.
+- **Site settings** (Admin › Settings › Plugins, recorded in the staff action log): permissions on/off, kill switch,
+  "all hard-to-undo actions", "until I remove it", never-remembered actions, trusted apps, who may give permissions
+  (default: administrators).
+- **Discourse notification** to the member on every new permission (never e-mailed); audit events for every step.
+- `bin/runtime-test-key` (test keys from the command line only); live regression `tests/confirmation_v2_live.rb`.
+
+### Changed
+- Who may give a standing permission is now a site setting, default **administrators only**. "Do not ask again" rules that
+  members created on 1.2.7–1.2.12 are migrated but stop working for non-administrators (shown "not in force now"; the
+  member can remove them). Every member can still approve each action.
+- A gated tool runs only with the core's admission object; a hand-made "confirmed" context is refused.
+- The seeded OAuth client `goldnat` is shown as "goldnat (goldnat.ai)".
+- `POST /api/aiconnect-tools` with a runtime signature is answered in place (no 307 redirect).
+
 ## [1.2.12] - unreleased (built 2026-12-03)
 
 Licence hardening (licence audit findings #3/#5/#7, AgentLog RESEARCH-LICENCE-BYPASS-AUDIT-2026-12-03; same rules as Moodle core 2.2.15 and NodeBB 1.0.28).

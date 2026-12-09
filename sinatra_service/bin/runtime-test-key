@@ -1,0 +1,44 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# runtime-test-key — make a TEST Ed25519 key for the signed runtime (servio-runtime-v1), command line only.
+#
+#   ruby bin/runtime-test-key --private-out=FILE [--keys-file=FILE] [--runtime=goldnat] [--minutes=60]
+#
+# Writes the PUBLIC key (kid "test-…", valid at most 60 minutes) into the bridge's test-keys file
+# (default sinatra_service/data/runtime-test-keys.json, or $AI_CONNECT_RUNTIME_TEST_KEYS), mode 0600, and the
+# PRIVATE key (PEM) to --private-out, mode 0600, for the regression script that signs requests. No setting and no
+# HTTP request can add a key; the bridge ignores the file when it is group/world-writable or the key is expired.
+require 'openssl'
+require 'json'
+require 'base64'
+require 'securerandom'
+require 'time'
+require 'fileutils'
+
+opts = ARGV.each_with_object({}) { |a, h| k, v = a.sub(/\A--/, '').split('=', 2); h[k] = v || true }
+priv_out = opts['private-out']
+abort 'usage: runtime-test-key --private-out=FILE [--keys-file=FILE] [--runtime=goldnat] [--minutes=60]' unless priv_out.is_a?(String)
+
+keys_file = opts['keys-file'] || ENV['AI_CONNECT_RUNTIME_TEST_KEYS'] || File.expand_path('../data/runtime-test-keys.json', __dir__)
+minutes = [[(opts['minutes'] || 60).to_i, 1].max, 60].min
+key = OpenSSL::PKey.generate_key('ED25519')
+raw = key.public_to_der[-32, 32]
+x = Base64.urlsafe_encode64(raw, padding: false)
+kid = "test-#{SecureRandom.hex(6)}"
+now = Time.now.utc
+entry = { 'runtime' => (opts['runtime'] || 'goldnat').to_s, 'kid' => kid, 'x' => x,
+          'created_at' => now.iso8601, 'expires_at' => (now + minutes * 60).iso8601 }
+
+doc = begin
+  JSON.parse(File.read(keys_file))
+rescue StandardError
+  { 'keys' => [] }
+end
+doc['keys'] = Array(doc['keys']).select { |k| (Time.iso8601(k['expires_at'].to_s) rescue Time.at(0)) > now } + [entry]
+FileUtils.mkdir_p(File.dirname(keys_file))
+File.open(keys_file, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |f| f.write(JSON.pretty_generate(doc)) }
+File.chmod(0o600, keys_file)
+File.open(priv_out, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |f| f.write(key.private_to_pem) }
+File.chmod(0o600, priv_out)
+puts JSON.generate(kid: kid, x: x, keys_file: keys_file, private_out: priv_out, expires_at: entry['expires_at'])

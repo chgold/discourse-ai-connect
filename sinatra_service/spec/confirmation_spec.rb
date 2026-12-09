@@ -137,7 +137,9 @@ RSpec.describe 'user-confirm-v1 confirmation flow' do
     expect(res.status).to eq(200)
     expect(res.body).to include('Done. The action ran once')
     expect(runs.size).to eq(1)
-    expect(runs.first[1]).to eq(mode: 'confirmed', id: a['confirmation_id'])
+    # 1.3.0: the context also carries the core's admission object (add-ons verify it with Confirmation.admits?)
+    expect(runs.first[1].slice(:mode, :id)).to eq(mode: 'confirmed', id: a['confirmation_id'])
+    expect(AiConnect::Confirmation.admitted?(runs.first[1][:admission])).to be(true)
 
     again = decide(a['confirmation_id'], 'confirm')
     expect(again.status).to eq(409)
@@ -205,14 +207,18 @@ RSpec.describe 'user-confirm-v1 confirmation flow' do
   end
 
   it 'autonomy grant: per user + tool + client, revocable' do
+    # 1.3.0: who may give standing grants is a site setting (default: administrators); allow this member here.
+    AiConnect::SiteContext.fetcher = ->(_uid) { { 'settings' => {}, 'user' => { 'id' => 2, 'may_grant' => true } } }
+    AiConnect::SiteContext.reset!
     a = call('qa.wipeThing', { thing_id: 7 })
     decide(a['confirmation_id'], 'confirm', autonomy: '1')
-    grants = ConfirmationStore.autonomy_for_user(2)
-    expect(grants.map { |g| [g['tool'], g['client_id']] }).to eq([['qa.wipeThing', 'claude']])
+    grants = ConfirmationStore.list_grants(2)
+    expect(grants.map { |g| [g['scope'], g['client_id'], g['duration']] }).to eq([['tool:qa.wipeThing', 'claude', 'permanent']])
 
     call('qa.wipeThing', { thing_id: 11 })
     expect(last_response.status).to eq(200)
-    expect(runs.last).to eq([11, { mode: 'autonomous' }])
+    expect(runs.last[0]).to eq(11)
+    expect(runs.last[1][:mode]).to eq('autonomous')
 
     gpt = DB.save_tokens('chatgpt', 2, 'read write')[:access]
     call('qa.wipeThing', { thing_id: 12 }, gpt)
@@ -225,6 +231,9 @@ RSpec.describe 'user-confirm-v1 confirmation flow' do
     header 'X-Discourse-Uid', nil
     call('qa.wipeThing', { thing_id: 13 })
     expect(last_response.status).to eq(202)
+  ensure
+    AiConnect::SiteContext.fetcher = nil
+    AiConnect::SiteContext.reset!
   end
 
   it 'site kill switch turns autonomy off' do

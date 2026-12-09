@@ -7,3 +7,4 @@ sinatra_service/log/
 sinatra_service/tmp/
 *.log
 sinatra_service/dist/
+sinatra_service/data/

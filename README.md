@@ -35,6 +35,16 @@ AI Connect has two cooperating pieces:
 
 The two parts trust each other only through a shared secret (`ai_connect_proxy_secret` / `AI_CONNECT_PROXY_SECRET`). If it is unset, the sensitive routes return `503`.
 
+### Actions that need the user's confirmation (1.3.0)
+
+Paid add-ons (Goldnat for Discourse — Moderator) bring actions that delete or punish. They never run on the AI's call:
+the user confirms on **AI actions** (`/ai-connect-plugin/ai-actions`, signed in to the forum) or, in a trusted AI app
+that signs its requests (goldnat), on the app's approval card. The user may let an app run such an action without
+asking for one hour, today, this conversation or until they remove it, and sees and removes these permissions on
+**My AI agents' permissions** (`/ai-connect-plugin/ai-actions/permissions`). Administrators choose who may give such
+permissions (default: administrators only), can turn them off or stop them all at once (Admin › Settings › Plugins,
+filter `ai_connect`), and see everything on `/ai-connect-plugin/ai-actions/admin`. Details: `docs/confirmation-v2.md`.
+
 ### 35 tools (all `read` scope)
 
 | Group | Tools |

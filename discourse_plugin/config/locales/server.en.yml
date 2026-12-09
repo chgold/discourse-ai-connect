@@ -4,6 +4,13 @@ en:
     ai_connect_bridge_url: "URL of the AI Connect Sinatra bridge service."
     ai_connect_proxy_secret: "Shared secret sent to the bridge on every proxied request (X-AI-Connect-Proxy-Secret). Must equal AI_CONNECT_PROXY_SECRET in the bridge env. Leave empty to use the AI_CONNECT_PROXY_SECRET environment variable. Without it the bridge refuses consent and token routes."
     ai_connect_notify_login: "Notify the bridge service when a user logs in (optional)."
+    ai_connect_grants_enabled: "Let members allow an AI app to run actions that need their confirmation without asking every time (standing permissions). Off = no new permissions are given; each action is still confirmed by the member."
+    ai_connect_grants_kill_switch: "Emergency stop: no standing permission is honoured (nothing is deleted). Every action that needs a confirmation asks the member again."
+    ai_connect_grants_category: "Allow a permission for all hard-to-undo actions at once (deleting, suspending, silencing). Never covers a money action."
+    ai_connect_grants_permanent: "Allow \"until I remove it\" permissions. Turning this off stops the existing ones at once."
+    ai_connect_grants_never_tools: "Actions that are never remembered (always asked), e.g. discourse.deleteTopic, or discourse.* for all of a module."
+    ai_connect_trusted_runtimes: "Trusted AI apps: apps recognised by the signature of their requests (not by their client id). They may show the member an approval card inside the app. Empty = trust no app; members confirm on this site only."
+    ai_connect_grant_groups: "Groups whose members may give standing permissions to AI apps (default: administrators). Members of other groups still approve each action themselves."
   ai_connect:
     consent:
       title: "AI Agent Authorization Request"

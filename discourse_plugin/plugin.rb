@@ -2,7 +2,7 @@
 
 # name: discourse-ai-connect
 # about: Lets AI agents (Claude, ChatGPT, Gemini, etc.) search and read your Discourse forum with OAuth 2.0, as the user who approved them.
-# version: 1.2.12
+# version: 1.3.0
 # authors: Chen Gold-Tovi (chgold)
 # url: https://github.com/chgold/discourse-ai-connect
 # required_version: 2.7.0
@@ -10,6 +10,7 @@
 enabled_site_setting :ai_connect_enabled
 
 register_asset 'stylesheets/ai-connect.scss'
+register_svg_icon 'key'
 
 after_initialize do
   module ::AiConnect
@@ -41,10 +42,22 @@ after_initialize do
     delete '/tokens/:prefix'          => 'proxy#revoke_user_token',       constraints: { prefix: /[^\/]+/ }
     post   '/tokens/bulk-revoke'      => 'proxy#bulk_revoke_user_tokens'
 
-    # AI actions waiting for the user's confirmation (user-confirm-v1, 1.2.7) — session + CSRF only
-    get  '/ai-actions'                  => 'proxy#ai_actions'
-    post '/ai-actions/decide'           => 'proxy#ai_actions_decide'
-    post '/ai-actions/autonomy/revoke'  => 'proxy#ai_actions_revoke_autonomy'
+    # AI actions waiting for the user's confirmation (user-confirm-v1 1.2.7, v2 1.3.0) — session + CSRF only
+    get  '/ai-actions'                     => 'proxy#ai_actions'
+    post '/ai-actions/decide'              => 'proxy#ai_actions_decide'
+    post '/ai-actions/autonomy/revoke'     => 'proxy#ai_actions_revoke_autonomy'
+    get  '/ai-actions/permissions'         => 'proxy#ai_actions_permissions'
+    post '/ai-actions/permissions/revoke'  => 'proxy#ai_actions_permissions_revoke'
+    post '/ai-actions/permissions/new'     => 'proxy#ai_actions_permissions_new'
+    get  '/ai-actions/grant-request'       => 'proxy#ai_actions_grant_request'
+    post '/ai-actions/grant-request'       => 'proxy#ai_actions_grant_request_decide'
+    get  '/ai-actions/admin'               => 'proxy#ai_actions_admin'
+    post '/ai-actions/admin'               => 'proxy#ai_actions_admin_action'
+
+    # Bridge -> Discourse (shared secret, loopback): site settings + the member's rights for the confirmation flow,
+    # and the notification on a new standing permission.
+    get  '/internal/confirm-context'       => 'proxy#internal_confirm_context'
+    post '/internal/grant-notification'    => 'proxy#internal_grant_notification'
 
     # Admin token management (Discourse admin only)
     get    '/admin/tokens'            => 'proxy#admin_tokens'

@@ -33,6 +33,8 @@ Minimum requirements:
 ```bash
 sudo -u discourse-dev bash -c 'cd /workspace/plugins/discourse/discourse-ai-connect/sinatra_service && bundle exec rspec'
 ```
+User confirmation v2 (1.3.0): `docs/confirmation-v2.md`; rspec `spec/confirmation_v2_spec.rb`; live regression
+`sinatra_service/tests/confirmation_v2_live.rb` — run it ONLY against a separate Discourse copy (never the shared DEV).
 
 ## Git
 All git commands prefixed with `GIT_MASTER=1`. Do NOT commit without explicit user approval.
