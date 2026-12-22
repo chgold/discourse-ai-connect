@@ -164,17 +164,13 @@ class McpServer
   # Tools this token may call now (the manifest list for its scope), by name.
   def list_tools
     scopes = @auth[:scope].to_s.split(/\s+/)
-    tools = @registry.all_tools.select do |t|
+    pro = {}
+    @registry.all_modules.each { |m| m.tools.each_value { |t| pro[t[:name].to_s] = true if t[:pro_only] } }
+    tools = @registry.all_tools(scope: scopes.join(' ')).select do |t|
       required = (t[:required_scope] || 'read').to_s
-      scopes.include?(required) && (!t[:pro_only] || scopes.include?('write'))
+      scopes.include?(required) && (!pro[t[:name].to_s] || scopes.include?('write'))
     end
-    confirm = @registry.respond_to?(:confirmation_tools) ? @registry.confirmation_tools : {}
-    tools.map do |t|
-      d = t.dup
-      c = confirm[t[:name]] || confirm[t[:name].to_s]
-      d[:confirmation] ||= c if c
-      self.class.tool_definition(d)
-    end.sort_by { |d| d[:name] }
+    tools.map { |t| self.class.tool_definition(t) }.sort_by { |d| d[:name] }
   end
 
   # Handles one HTTP request. Returns [status, headers, body_string].
