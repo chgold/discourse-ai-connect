@@ -140,6 +140,42 @@ AI Connect uses **OAuth2 Authorization Code Grant with PKCE** (RFC 7636). PKCE i
 | POST   | `/api/ai-connect/revoke`     | none (token possession)   | RFC 7009 revocation: `token` (+ optional `token_type_hint`), form or JSON; revokes the whole pair; always `200` except `400 invalid_request` when `token` is missing |
 | GET/POST | `/api/ai-connect/v1/tools/:name` | Bearer access token  | Tool execution                                       |
 | GET    | `/health`                    | none                      | Health check                                         |
+| POST   | `/api/aiconnect-mcp`         | Bearer (header only)      | Native remote MCP endpoint (1.4.0)                   |
+| GET    | `/api/ai-connect/mcp/.well-known/oauth-protected-resource` | none | RFC 9728 Protected Resource Metadata  |
+| GET    | `/api/ai-connect/oauth/.well-known/oauth-authorization-server` (and `openid-configuration`) | none | RFC 8414 authorization server metadata |
+| GET/POST | `/ai-connect-plugin/ai-apps` | Discourse session, administrators, CSRF | Approved apps (n8n and other OAuth clients) |
+
+### Native MCP endpoint and Approved apps (1.4.0)
+
+**MCP address:** `{forum}/api/aiconnect-mcp` — paste it into Claude, ChatGPT, n8n or any remote-MCP client. The member
+signs in to Discourse and approves the connection; every tool then runs as that member, with that member's Discourse
+permissions (Guardian), exactly as on the tool endpoint (same rate limit, same confirmation gate, same audit).
+
+- Streamable HTTP, JSON answers only, stateless (no `Mcp-Session-Id`, no SSE). MCP 2026-07-28 (`server/discover`,
+  per-request `_meta`, `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` checked) and the older `initialize` handshake
+  (2025-11-25, 2025-06-18, 2025-03-26).
+- The token is read from the `Authorization` header only. No token → `401` with
+  `WWW-Authenticate: Bearer resource_metadata="{forum}/api/ai-connect/mcp/.well-known/oauth-protected-resource"`.
+- OAuth discovery: issuer `{forum}/api/ai-connect/oauth`, metadata at `{issuer}/.well-known/oauth-authorization-server`
+  and `/.well-known/openid-configuration` — PKCE S256 only, no dynamic client registration, `iss` on every authorization
+  response (RFC 9207), `resource` must be this forum (RFC 8707). All of these sit under paths the standard reverse proxy
+  already sends to the bridge (`/api/ai-connect/…`, `/api/aiconnect-*`).
+- `/oauth/authorize` is checked by the bridge before the Discourse login page: a refused request (unknown client, foreign
+  `resource`, PKCE `plain`, a bad client metadata document) is an error page even for a signed-out browser.
+- **Client ID Metadata Documents:** an app may use the https URL of its own metadata document as `client_id`. The
+  document is read safely (https on port 443, public addresses only, no redirect, 5 s, 64 KiB); its redirect URIs are
+  the only ones accepted.
+- A tool that needs the member's confirmation never runs from MCP: the answer is a tool result "not done yet" with the
+  confirmation link (or `input_required` for clients with URL elicitation). The retry only reports the result.
+- **Audit:** every tool call (REST and MCP) writes one row to `ai_connect_tool_audit` (channel `rest` / `mcp`, member,
+  client, tool, outcome — no arguments, no results, kept 90 days); its id comes back as `X-Servio-Audit-Id`.
+
+**Approved apps** (`/ai-connect-plugin/ai-apps`, administrators): automation tools such as n8n sign in with OAuth but
+cannot introduce themselves. The administrator adds the app with its exact callback URL(s) and permission levels and
+gets a client ID (`app-…`) and, optionally, a client secret shown once (stored only as a SHA-256 fingerprint). The app
+uses authorization code + PKCE and refresh tokens; a confidential app authenticates with `client_secret_basic` or
+`client_secret_post` (also on refresh). Deleting the app cuts all its connections at once. Approved apps are never
+listed in the public manifest.
 
 ### Flow
 
@@ -244,6 +280,10 @@ curl -X POST http://localhost:8086/api/ai-connect/v1/tools/discourse.getUserProf
 | `RATE_LIMIT_TOKEN_PER_HOUR`       | `200`                    | Token endpoint / hour / IP                       |
 | `DEV_ALLOW_UID_PARAM`             | `0`                      | Dev only: trust `uid` form param                 |
 | `DISCOURSE_STUB_MODE`             | `0`                      | Serve stub data instead of real Discourse        |
+| `AICONNECT_MCP_ENABLED`           | on                       | `0` switches the native MCP endpoint off (404)   |
+| `AICONNECT_MCP_CIMD`              | on                       | `0` refuses apps identified by a Client ID Metadata Document URL |
+| `AICONNECT_MCP_CIMD_HOSTS`        | _(empty)_                | Only these hosts may publish such documents      |
+| `AICONNECT_MCP_ORIGINS`           | _(empty)_                | Extra browser origins allowed on the MCP endpoint (the forum's own origin always is) |
 
 ---
 

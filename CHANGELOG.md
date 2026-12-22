@@ -4,6 +4,35 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows
 [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - unreleased (built 2026-12-22)
+
+Native remote MCP endpoint + Approved apps (same contract as XenForo core 1.4.0, WordPress core 1.5.0, Drupal 1.14.0,
+Moodle 2.4.0, PrestaShop 1.5.0, NodeBB 1.1.0). Includes 1.3.0. Task WORK-MCP-7CORES-2026-12-22.
+
+### Added
+- **MCP endpoint** `{forum}/api/aiconnect-mcp` (servio-mcp-v1, on the bridge): Streamable HTTP JSON, stateless, MCP
+  2026-07-28 and the legacy `initialize` handshake; Bearer from the header only; 401 + RFC 9728 resource metadata;
+  `tools/list` = the tools the token's scope allows; `tools/call` runs the tool endpoint's own path (`ToolGateway` →
+  `run_tool`: token, user block, scope, rate limit, runtime signature, validation, confirmation gate + grants, the tool
+  as the member through Discourse's Guardian). Confirmation-gated tools answer "not done yet" + the confirmation link, or
+  an MRTR URL elicitation with an HMAC-signed `requestState` bound to member, client, tool, arguments and expiry. A token
+  missing a scope the member could hold gets 403 `insufficient_scope` (step-up).
+- **OAuth discovery** (OIDC-shaped AS metadata, empty JWKS — no ID token), S256 only, no dynamic registration; `iss` on
+  every authorization redirect (approve and deny); `resource` must name this forum (`invalid_target`).
+- **Client ID Metadata Documents** read SSRF-safely (https:443, every resolved address public, connection pinned, no
+  redirect, 5 s, 64 KiB), stored as `cimd-…` clients; raw `cimd-` ids refused.
+- **Approved apps** page (`/ai-connect-plugin/ai-apps`, administrators, staff action logged): n8n and other OAuth clients
+  with exact callback URLs and permission levels; optional client secret (shown once, SHA-256 stored);
+  `client_secret_basic` / `client_secret_post` at the token endpoint and on refresh; a refresh token stays bound to its
+  client; deleting an app revokes its tokens. `app-` / `cimd-` clients match exactly only and are never in the manifest.
+- **Tool-call audit** `ai_connect_tool_audit` (bridge database): one row per REST (`rest`) and MCP (`mcp`) call,
+  `X-Servio-Audit-Id`.
+
+### Changed
+- Discourse plugin: `/ai-connect-plugin/authorize` asks the bridge first — a refused request is a 400 error page even
+  for a signed-out browser (before: the login page first); `resource`, `code_challenge_method` and `response_type` are
+  forwarded.
+
 ## [1.3.0] - unreleased (built 2026-12-09)
 
 User confirmation v2 + signed runtime (CONFIRMATION-FLOW-SPEC §10–§18; same contract as XenForo 1.2.93, WordPress 1.3.0,

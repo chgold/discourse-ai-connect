@@ -108,7 +108,8 @@ async function consent(clientId, redirectUri, scope, { approve = true } = {}) {
     const login = 'mcp140qa' + crypto.randomBytes(3).toString('hex');
     const pw = 'Qa' + crypto.randomBytes(16).toString('hex');
     const mk = await req('POST', DAPI + '/users.json', { headers: Object.assign({}, APIH, JSONH), body: JSON.stringify({ name: 'QA ' + login, username: login, email: login + '@example.invalid', password: pw, active: true, approved: true }) });
-    const uid = mk.json && mk.json.user_id;
+    const who = await req('GET', DAPI + '/u/' + login + '.json', { headers: APIH });
+    const uid = mk.json && mk.json.success && who.json && who.json.user ? who.json.user.id : 0;
     check('fixture: fresh plain member created (uid ' + uid + ')', uid > 1, mk.text.slice(0, 200));
     const csrf = await req('GET', BASE + '/session/csrf', { headers: { 'X-Requested-With': 'XMLHttpRequest' }, cookies: true });
     const si = await req('POST', BASE + '/session', { headers: Object.assign({ 'X-CSRF-Token': csrf.json.csrf, 'X-Requested-With': 'XMLHttpRequest' }, FORM), body: form({ login, password: pw }), cookies: true });
@@ -199,9 +200,13 @@ async function consent(clientId, redirectUri, scope, { approve = true } = {}) {
     // the member's own topic, written as the member through Discourse's API (the Pro createTopic refuses a member's very
     // first post on purpose — first_post_guard)
     r = await req('POST', DAPI + '/posts.json', { headers: Object.assign({}, APIH, { 'Api-Username': login }, JSONH),
-        body: JSON.stringify({ title: 'MCP 1.4.0 regression topic ' + login, raw: 'Fixture of the MCP 1.4.0 regression — it deletes nothing.', category: 1 }) });
+        body: JSON.stringify({ title: 'MCP 1.4.0 regression topic ' + login, raw: 'Fixture of the MCP 1.4.0 regression — it deletes nothing.', category: 5 }) });
+    const topicId = r.json && r.json.topic_id;
+    // a reply of his own (Discourse lets a member delete his own reply; the first post of a topic only staff)
+    r = await req('POST', DAPI + '/posts.json', { headers: Object.assign({}, APIH, { 'Api-Username': login }, JSONH),
+        body: JSON.stringify({ topic_id: topicId, raw: 'Own reply — the target of the deletePost confirmation case (never deleted).' }) });
     const postId = r.json && r.json.id;
-    check('fixture: the member\'s own topic', r.status === 200 && postId > 0, r.status + ' ' + r.text.slice(0, 200));
+    check('fixture: the member\'s own topic + reply', r.status === 200 && postId > 0, r.status + ' ' + r.text.slice(0, 200));
     r = await rpc(T, 'tools/call', { name: 'discourse.deletePost', arguments: { post_id: postId } });
     const sc = (r.json && r.json.result && r.json.result.structuredContent) || {};
     check('deletePost over MCP → NOT DONE, pending_confirmation, confirm_url on this host', sc.status === 'pending_confirmation' && String(sc.confirm_url || '').startsWith(ORIGIN) && r.json.result.isError === false, r.text.slice(0, 300));
