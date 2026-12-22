@@ -8,7 +8,7 @@ module ManifestController
     payload = {
       schema_version:  '1.0',
       name:            'discourse-plugin',
-      version:         '1.3.0',
+      version:         DiscourseAiConnect::PLUGIN_VERSION,
       description:     'AI Connect for Discourse — search, read and participate in community discussions via AI agents',
       api_version:     'v1',
       capabilities:    { tools: true, resources: false, prompts: false },
@@ -26,6 +26,9 @@ module ManifestController
       },
       tools: registry.all_tools(scope: scope),
     }
+
+    # 1.4.0: the native remote MCP endpoint (servio-mcp-v1)
+    payload[:mcp] = McpMetadata.manifest_block([McpServer::MODERN_VERSION, *McpServer::LEGACY_VERSIONS]) if defined?(McpServer) && McpMetadata.enabled?
 
     # user-confirm-v1 (1.2.7): advertised only when a loaded tool declares confirmation (the Pro package).
     if defined?(AiConnect::Confirmation) && (block = AiConnect::Confirmation.manifest_block(payload[:tools]))

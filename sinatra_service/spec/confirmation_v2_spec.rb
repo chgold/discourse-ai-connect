@@ -156,7 +156,7 @@ RSpec.describe 'user confirmation v2 + signed runtime' do
       get '/api/ai-connect/manifest'
       m = JSON.parse(last_response.body)
       c = m['confirmation']
-      expect(m['version']).to eq('1.3.0')
+      expect(m['version']).to eq(DiscourseAiConnect::PLUGIN_VERSION) # 1.4.0: the bridge's own version
       expect(c['version']).to eq(2)
       expect(c['inline']['secret_header']).to eq('X-Servio-Confirm-Secret')
       expect(c['grants']['financial_scopes']).to eq(['tool'])

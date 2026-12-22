@@ -3,6 +3,10 @@ require 'base64'
 require 'securerandom'
 require 'cgi'
 require_relative '../lib/redirect_uri'
+require_relative '../lib/mcp/metadata'
+require_relative '../lib/mcp/store'
+require_relative '../lib/mcp/cimd'
+require_relative '../lib/mcp/approved_apps'
 
 module OAuthController
   def self.base_url
@@ -50,13 +54,48 @@ module OAuthController
     path.match?(%r{\A(/[A-Za-z0-9._~-]+)+\z}) ? path : ''
   end
 
+  # 1.4.0: the client of an authorization request. A Client ID Metadata Document URL is read SSRF-safely and becomes its
+  # "cimd-" row; a raw "cimd-" id is never accepted from a request; "app-" (Approved apps) and "cimd-" rows are matched
+  # exactly (never through the loose client-name matching). Returns [client_row, error_description].
+  def self.resolve_client(client_id)
+    id = client_id.to_s
+    if McpCimd.url?(id)
+      r = McpCimd.resolve(id)
+      return [nil, r[:error]] unless r[:ok]
+
+      return [McpStore.client_exact(r[:id]), nil]
+    end
+    return [nil, 'Unknown client_id'] if McpCimd.reserved_id?(id)
+    return [McpApprovedApps.app_id?(id) ? McpStore.client_exact(id) : nil, 'Unknown client_id'] if id.start_with?(McpApprovedApps::PREFIX)
+
+    [DB.get_client(id), 'Unknown client_id']
+  end
+
+  # Scope of an authorization: an Approved app or a CIMD client may only ask for its own levels; offline_access is implied.
+  # Returns nil when nothing is left (invalid_scope).
+  def self.scope_for(client, requested)
+    asked = requested.to_s.split(/\s+/).reject { |x| x.empty? || x == 'offline_access' }
+    id = client['client_id'].to_s
+    return sanitize_scope(asked.join(' ')) unless McpApprovedApps.app_id?(id) || id.start_with?(McpCimd::PREFIX)
+
+    own = client['scopes'].to_s.split(/\s+/)
+    kept = (asked.empty? ? own : asked) & own & ALLOWED_SCOPES
+    kept.empty? ? nil : kept.join(' ')
+  end
+
+  # RFC 9207: the iss parameter on every authorization response.
+  def self.with_iss(url) = "#{url}&iss=#{CGI.escape(McpMetadata.issuer)}"
+
   def self.authorize(params, env)
     client_id = params['client_id']
     challenge = params['code_challenge']
     return error_html('invalid_request', 'Missing client_id or code_challenge') unless client_id && challenge
+    return error_html('invalid_request', 'response_type must be code') if params.key?('response_type') && params['response_type'].to_s != 'code'
+    # RFC 8707: a resource indicator must name this forum.
+    return error_html('invalid_target', 'The resource parameter does not name this forum.') unless McpMetadata.resource_allowed?(params['resource'])
 
-    client = DB.get_client(client_id)
-    return error_html('invalid_client', 'Unknown client_id') unless client
+    client, why = resolve_client(client_id)
+    return error_html('invalid_client', why || 'Unknown client_id') unless client
 
     redirect = params['redirect_uri'].to_s
     state    = params['state'].to_s
@@ -72,7 +111,10 @@ module OAuthController
     # If we can resolve the user from the Discourse session header, show consent.
     # Otherwise prompt them to login at Discourse first.
     uid = resolve_uid(params, env)
-    scope = clamp_scope(sanitize_scope(params['scope']), uid)
+    asked = scope_for(client, params['scope'])
+    return error_html('invalid_scope', 'This app may not ask for these permission levels.') if asked.nil?
+
+    scope = clamp_scope(asked, uid)
     # Consent rendered through the Discourse proxy posts back to the proxy
     # route (so the session + CSRF token are re-checked by Discourse).
     form_action = env['ai_connect.trusted_proxy'] && env['HTTP_X_DISCOURSE_UID'] ? "#{proxy_base_path(env)}/ai-connect-plugin/authorize" : '/oauth/authorize'
@@ -80,6 +122,9 @@ module OAuthController
     csrf_field = csrf.empty? ? '' : %(<input type="hidden" name="authenticity_token" value="#{CGI.escapeHTML(csrf)}">)
 
     if uid.nil?
+      # 1.4.0: the request is valid — the Discourse proxy sends a signed-out browser to the login page.
+      return LoginRequired.new('login_required') if env['ai_connect.trusted_proxy'] == true
+
       return <<~HTML
         <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>AI Connect — Sign in required</title>
         <style>body{font-family:system-ui,sans-serif;max-width:480px;margin:80px auto;padding:20px}
@@ -116,7 +161,7 @@ module OAuthController
   def self.handle_consent(params, env)
     # 1.2.8: client and registered redirect_uri are checked BEFORE Approve or
     # Deny redirects anywhere (Deny used to redirect to whatever was posted).
-    client = DB.get_client(params['client_id'])
+    client, = resolve_client(params['client_id'])
     return { error: 'invalid_client' } unless client
 
     redirect_uri = params['redirect_uri'].to_s
@@ -130,7 +175,7 @@ module OAuthController
     if params['approved'] != 'true'
       return { error: 'access_denied', error_description: 'Authorization denied' } if oob
 
-      return { redirect: "#{redirect_uri}#{sep}error=access_denied&state=#{CGI.escape(state)}" }
+      return { redirect: with_iss("#{redirect_uri}#{sep}error=access_denied&state=#{CGI.escape(state)}") }
     end
 
     # Re-validate the UID came from a trusted source — never trust the raw form value alone.
@@ -144,28 +189,40 @@ module OAuthController
     return { error: 'invalid_request', error_description: 'Only S256 code_challenge_method is supported' } unless method.empty? || method == 'S256'
 
     code = SecureRandom.hex(32)
-    scope = clamp_scope(sanitize_scope(params['scope']), uid)
-    DB.save_code(code, params['client_id'], uid, scope, challenge, redirect_uri)
+    asked = scope_for(client, params['scope'])
+    return { error: 'invalid_scope' } if asked.nil?
+
+    scope = clamp_scope(asked, uid)
+    DB.save_code(code, client['client_id'], uid, scope, challenge, redirect_uri)
 
     dest = if oob
              "#{base_url}/oauth/callback?code=#{code}&state=#{CGI.escape(state)}"
            else
-             "#{redirect_uri}#{sep}code=#{code}&state=#{CGI.escape(state)}"
+             with_iss("#{redirect_uri}#{sep}code=#{code}&state=#{CGI.escape(state)}")
            end
     { redirect: dest }
   end
 
   # 1.2.9: error page marker — the route answers it with HTTP 400.
   class ErrorPage < String; end
+  # 1.4.0: a valid request of a signed-out browser (Discourse proxy) — the route answers 401 login_required.
+  class LoginRequired < String; end
 
   # RFC 6749 §5.2 — HTTP status for a token endpoint error code.
   def self.token_error_status(error)
     error.to_s == 'invalid_client' ? 401 : 400
   end
 
-  def self.token(params, ip: nil)
+  def self.token(params, ip: nil, auth_header: nil)
     grant = params['grant_type']
     return { error: 'invalid_request', error_description: 'grant_type is required' } if grant.nil? || grant.to_s.empty?
+    # 1.4.0: client credentials of an Approved app (client_secret_basic / client_secret_post); a URL client_id (Client ID
+    # Metadata Document) maps to its stored row; the resource indicator must name this forum.
+    creds = McpApprovedApps.credentials(auth_header, params)
+    return creds if creds[:error]
+
+    sent_id = creds[:client_id].to_s.empty? ? '' : McpCimd.token_client_id(creds[:client_id])
+    return { error: 'invalid_target', error_description: 'The resource parameter does not name this forum.' } unless McpMetadata.resource_allowed?(params['resource'])
 
     if grant == 'authorization_code'
       return { error: 'invalid_request', error_description: 'code is required' } if params['code'].to_s.empty?
@@ -173,11 +230,15 @@ module OAuthController
       return { error: 'invalid_grant' } unless rec
       return { error: 'invalid_grant', error_description: 'Code expired or already used' } unless rec['used'] == 'f' && Time.now.to_i < rec['expires_at'].to_i
       # 1.2.8: the code is bound to its client and redirect_uri.
-      unless params['client_id'].to_s.empty?
-        sent_client = DB.get_client(params['client_id'])
-        code_client = DB.get_client(rec['client_id'])
-        return { error: 'invalid_grant', error_description: 'client_id does not match the authorization code' } unless sent_client && code_client && sent_client['client_id'] == code_client['client_id']
+      unless sent_id.empty?
+        exact = sent_id.start_with?(McpCimd::PREFIX) || McpApprovedApps.app_id?(sent_id)
+        sent_client = exact ? McpStore.client_exact(sent_id) : DB.get_client(sent_id)
+        unless sent_client && sent_client['client_id'] == rec['client_id']
+          return { error: creds[:basic] ? 'invalid_client' : 'invalid_grant', error_description: 'client_id does not match the authorization code' }
+        end
       end
+      auth_err = McpApprovedApps.client_auth_error(rec['client_id'], creds[:client_secret])
+      return auth_err if auth_err
       sent_redirect = params.key?('redirect_uri') ? params['redirect_uri'] : nil
       return { error: 'invalid_grant', error_description: 'redirect_uri does not match the authorization request' } unless RedirectUri.token_matches?(rec['redirect_uri'], sent_redirect)
       return { error: 'invalid_grant', error_description: 'PKCE failed' } unless verify_pkce(params['code_verifier'], rec['code_challenge'])
@@ -190,6 +251,16 @@ module OAuthController
       return { error: 'invalid_request', error_description: 'refresh_token is required' } if params['refresh_token'].to_s.empty?
       rec = DB.get_token(params['refresh_token'])
       return { error: 'invalid_grant' } unless rec && rec['token_type'] == 'refresh' && Time.now.to_i < rec['expires_at'].to_i
+      # 1.4.0: a refresh token is bound to its client; a confidential client (Approved app with a secret) authenticates
+      # on refresh too.
+      if !sent_id.empty? && sent_id != rec['client_id']
+        reserved = rec['client_id'].to_s.start_with?(McpCimd::PREFIX) || McpApprovedApps.app_id?(rec['client_id'])
+        sent_client = DB.get_client(sent_id)
+        return { error: 'invalid_grant', error_description: 'client_id does not match the refresh token' } if reserved || !sent_client || sent_client['client_id'] != rec['client_id']
+      end
+      auth_err = McpApprovedApps.client_auth_error(rec['client_id'], creds[:client_secret])
+      return auth_err if auth_err
+
       DB.revoke_token(params['refresh_token'])
       tokens = DB.save_tokens(rec['client_id'], rec['uid'].to_i, rec['scope'], source: 'refresh', ip_address: ip)
       return { access_token: tokens[:access], token_type: 'Bearer', expires_in: 3600, refresh_token: tokens[:refresh], scope: rec['scope'] }

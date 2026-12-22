@@ -50,8 +50,24 @@ RSpec.describe 'OAuth PKCE flow' do
 
     it 'shows sign-in prompt when no uid resolved' do
       ENV['DEV_ALLOW_UID_PARAM'] = '0'
+      header PROXY_SECRET_HEADER_NAME, nil
       get '/oauth/authorize', { client_id: 'claude', code_challenge: challenge }
       expect(last_response.body).to include('Sign in required')
+    ensure
+      ENV['DEV_ALLOW_UID_PARAM'] = '1'
+    end
+
+    # 1.4.0: through the Discourse proxy a VALID request of a signed-out browser answers 401 login_required (the proxy
+    # sends the browser to the login page); an invalid one is still the 400 error page — checked before sign-in.
+    it 'answers login_required through the proxy when the request is valid but nobody is signed in' do
+      ENV['DEV_ALLOW_UID_PARAM'] = '0'
+      get '/oauth/authorize', { client_id: 'claude', code_challenge: challenge }
+      expect(last_response.status).to eq(401)
+      expect(JSON.parse(last_response.body)['error']).to eq('login_required')
+      get '/oauth/authorize', { client_id: 'claude', code_challenge: challenge, resource: 'https://evil.example/' }
+      expect(last_response.status).to eq(400)
+      expect(last_response.body).to include('invalid_target')
+    ensure
       ENV['DEV_ALLOW_UID_PARAM'] = '1'
     end
   end
@@ -228,7 +244,8 @@ RSpec.describe 'OAuth PKCE flow' do
         client_id: 'spec-agent', code_challenge: challenge, redirect_uri: 'http://app.local/cb',
         scope: 'read', uid: '1', approved: 'false', state: 'st9'
       }
-      expect(last_response.headers['Location']).to eq('http://app.local/cb?error=access_denied&state=st9')
+      # 1.4.0: RFC 9207 iss on every authorization response
+      expect(last_response.headers['Location']).to eq("http://app.local/cb?error=access_denied&state=st9&iss=#{CGI.escape(McpMetadata.issuer)}")
     end
 
     it 'OOB flow still works for the default clients (token without redirect_uri)' do

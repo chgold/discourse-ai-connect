@@ -6,7 +6,9 @@ module AiConnect
 
     PAGE_ACTIONS = %i[ai_actions ai_actions_decide ai_actions_revoke_autonomy ai_actions_permissions
                       ai_actions_permissions_revoke ai_actions_permissions_new ai_actions_grant_request
-                      ai_actions_grant_request_decide ai_actions_admin ai_actions_admin_action].freeze
+                      ai_actions_grant_request_decide ai_actions_admin ai_actions_admin_action ai_apps ai_apps_action].freeze
+    # 1.4.0: every authorization parameter the bridge checks (resource = RFC 8707, a CIMD URL as client_id, …)
+    AUTHORIZE_PARAMS = %i[client_id code_challenge code_challenge_method redirect_uri scope state resource response_type].freeze
     INTERNAL_ACTIONS = %i[internal_confirm_context internal_grant_notification].freeze
 
     skip_before_action :check_xhr, only: [:info, :manifest, :authorize, :handle_consent, *PAGE_ACTIONS, *INTERNAL_ACTIONS]
@@ -31,16 +33,14 @@ module AiConnect
     end
 
     def authorize
-      unless current_user
-        cookies[:destination_url] = request.fullpath
-        return redirect_to path('/login')
-      end
-
+      # 1.4.0: the bridge checks the request FIRST (client, CIMD document, redirect_uri, PKCE, resource): a refused request
+      # is its 400 error page even for a signed-out browser — never a trip through the login page. A valid request of a
+      # signed-out browser answers 401 login_required and goes to the login page (and back here).
       result = BridgeClient.proxy(
         :get,
         '/oauth/authorize',
         user:    current_user,
-        params:  params.permit(:client_id, :code_challenge, :redirect_uri, :scope, :state).to_h,
+        params:  params.permit(*AUTHORIZE_PARAMS).to_h,
         # The consent form posts back to this proxy; Discourse's CSRF check
         # must pass, so hand the bridge this session's token to embed.
         headers: { 'X-AI-Connect-CSRF' => form_authenticity_token,
@@ -48,6 +48,10 @@ module AiConnect
                    # <base_path>/ai-connect-plugin/authorize, not the domain root.
                    'X-AI-Connect-Base-Path' => Discourse.base_path.to_s }
       )
+      if result[:status] == 401 && !current_user
+        cookies[:destination_url] = request.fullpath
+        return redirect_to path('/login')
+      end
       render html: result[:body].to_s.html_safe, status: result[:status]
     rescue BridgeClient::BridgeError => e
       render plain: "Bridge unavailable: #{e.message}", status: 502
@@ -153,6 +157,28 @@ module AiConnect
         StaffActionLogger.new(current_user).log_custom(
           body['op'].to_s == 'reject' ? 'ai_connect_request_rejected' : 'ai_connect_permission_revoked',
           { grant_id: body['grant_id'], confirmation_id: body['confirmation_id'] }.compact
+        )
+      end
+    end
+
+    # 1.4.0: Approved apps page — administrators only (session; tokens refused; POST CSRF-checked by Discourse).
+    def ai_apps
+      return unless page_user!
+      raise Discourse::InvalidAccess unless current_user.admin?
+
+      proxy_page(:get, '/api/ai-connect/apps', params: params.permit(:created, :deleted, :error).to_h)
+    end
+
+    def ai_apps_action
+      page_post!
+      raise Discourse::InvalidAccess unless current_user.admin?
+
+      body = params.permit(:op, :client_id, :name, :redirect_uris, :scope_read, :scope_write, :scope_delete, :confidential).to_h
+      ok = proxy_page(:post, '/api/ai-connect/apps', body: body)
+      if ok
+        StaffActionLogger.new(current_user).log_custom(
+          body['op'].to_s == 'delete' ? 'ai_connect_app_deleted' : 'ai_connect_app_created',
+          { client_id: body['client_id'], name: body['name'] }.compact
         )
       end
     end

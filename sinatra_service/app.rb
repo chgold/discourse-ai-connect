@@ -25,9 +25,16 @@ require_relative 'controllers/info'
 require_relative 'controllers/confirmations'
 require_relative 'middleware/auth'
 require_relative 'middleware/rate_limit'
+require_relative 'lib/mcp/metadata'
+require_relative 'lib/mcp/store'
+require_relative 'lib/mcp/cimd'
+require_relative 'lib/mcp/approved_apps'
+require_relative 'lib/mcp/tool_gateway'
+require_relative 'lib/mcp/server'
+require_relative 'controllers/apps'
 
 class DiscourseAiConnect < Sinatra::Base
-  PLUGIN_VERSION = '1.3.0'
+  PLUGIN_VERSION = '1.4.0'
 
   LOGGER = Logger.new($stdout)
   LOGGER.progname = 'DiscourseAiConnect'
@@ -134,6 +141,7 @@ class DiscourseAiConnect < Sinatra::Base
 
   configure :production, :development do
     DB.init_schema
+    McpStore.init_schema # 1.4.0: tool-call audit + Approved apps / CIMD client columns
     ConfirmationStore.init_schema
 
     # Daily cleanup scheduler — background thread, fires once per process lifetime
@@ -211,6 +219,51 @@ class DiscourseAiConnect < Sinatra::Base
     { status: 'ok', service: 'discourse-ai-connect', version: PLUGIN_VERSION }.to_json
   end
 
+  # ---------------------------------------------------------------------------
+  # 1.4.0: native remote MCP endpoint + OAuth discovery (servio-mcp-v1)
+  # ---------------------------------------------------------------------------
+
+  %w[get post put delete patch].each do |verb|
+    send(verb, '/api/aiconnect-mcp') { mcp_endpoint }
+  end
+
+  ['/api/ai-connect/mcp/.well-known/oauth-protected-resource', '/api/aiconnect-mcp/.well-known/oauth-protected-resource',
+   '/.well-known/oauth-protected-resource/api/aiconnect-mcp'].each do |path|
+    get path do
+      halt 404, json_error('not_found') unless McpMetadata.enabled?
+      discovery_doc(McpMetadata.protected_resource)
+    end
+  end
+
+  ['/api/ai-connect/oauth/.well-known/oauth-authorization-server', '/api/ai-connect/oauth/.well-known/openid-configuration',
+   '/.well-known/oauth-authorization-server/api/ai-connect/oauth', '/.well-known/openid-configuration/api/ai-connect/oauth'].each do |path|
+    get path do
+      halt 404, json_error('not_found') unless McpMetadata.enabled?
+      discovery_doc(McpMetadata.authorization_server)
+    end
+  end
+
+  # No ID token is ever issued: an empty key set (OIDC discovery parsers need jwks_uri).
+  get '/api/ai-connect/oauth/jwks' do
+    discovery_doc({ keys: [] })
+  end
+
+  # Approved apps page (administrators, through the Discourse proxy: session + CSRF + admin re-checked here).
+  get '/api/ai-connect/apps' do
+    uid = page_uid!
+    halt 403, json_error('admin_required') unless page_admin?(uid)
+    content_type :html
+    headers 'Cache-Control' => 'no-store'
+    AppsController.page(uid, params, confirmation_page_opts)
+  end
+
+  post '/api/ai-connect/apps' do
+    uid = page_uid!
+    halt 403, json_error('admin_required') unless page_admin?(uid)
+    loc = AppsController.action(uid, page_body, confirmation_page_opts)
+    redirect loc, 303
+  end
+
   get '/api/ai-connect/manifest' do
     ManifestController.get(registry: settings.module_registry).to_json
   end
@@ -228,7 +281,7 @@ class DiscourseAiConnect < Sinatra::Base
     halt 400, json_error('missing_tool_name') unless tool_name
     if signed_request? # 1.3.0: see POST
       args = params['arguments'] ? (JSON.parse(params['arguments']) rescue {}) : params.to_h.reject { |k, _| %w[name tool].include?(k.to_s) }
-      return run_tool(tool_name.to_s, args.is_a?(Hash) ? args : {}, '', method: :get)
+      return rest_tool(tool_name.to_s, args.is_a?(Hash) ? args : {}, '', :get)
     end
     alias_redirect("/api/ai-connect/v1/tools/#{tool_name}?#{request.query_string}", 307)
   end
@@ -245,7 +298,7 @@ class DiscourseAiConnect < Sinatra::Base
     if signed_request?
       args = json_body['arguments'].is_a?(Hash) ? json_body['arguments'].dup : json_body.reject { |k, _| %w[name tool].include?(k) }
       %w[confirmation_id confirmation_new].each { |k| args[k] = json_body[k] if json_body.key?(k) && !args.key?(k) }
-      return run_tool(tool_name.to_s, args, body_str, method: :post)
+      return rest_tool(tool_name.to_s, args, body_str, :post)
     end
     alias_redirect("/api/ai-connect/v1/tools/#{tool_name}?#{request.query_string}", 307)
   end
@@ -263,6 +316,11 @@ class DiscourseAiConnect < Sinatra::Base
     page = OAuthController.authorize(params, request.env)
     # 1.2.9: a refused request is an error page with HTTP 400 (was 200).
     status 400 if page.is_a?(OAuthController::ErrorPage)
+    if page.is_a?(OAuthController::LoginRequired) # 1.4.0: valid request, signed-out browser (Discourse proxy)
+      status 401
+      content_type :json
+      return json_error('login_required')
+    end
     page
   end
 
@@ -291,7 +349,7 @@ class DiscourseAiConnect < Sinatra::Base
     json_body = parse_json(request.body.read)
     request.body.rewind
     input = json_body.is_a?(Hash) ? json_body.merge(params) : params
-    result = OAuthController.token(input, ip: client_ip)
+    result = OAuthController.token(input, ip: client_ip, auth_header: request.env['HTTP_AUTHORIZATION'])
     # RFC 6749 §5.1/§5.2 (1.2.9): token responses are never cached; an error is
     # HTTP 400 (401 + WWW-Authenticate for invalid_client), never 200.
     headers 'Cache-Control' => 'no-store', 'Pragma' => 'no-cache'
@@ -522,7 +580,7 @@ class DiscourseAiConnect < Sinatra::Base
     else
       params.to_h.reject { |k, _| excluded.include?(k.to_s) }
     end
-    run_tool(tool_name, args.is_a?(Hash) ? args : {}, '', method: :get)
+    rest_tool(tool_name, args.is_a?(Hash) ? args : {}, '', :get)
   end
 
   post '/api/ai-connect/v1/tools/:tool_name' do |tool_name|
@@ -530,7 +588,7 @@ class DiscourseAiConnect < Sinatra::Base
     request.body.rewind
     params_json = parse_json(body_str)
     params_json = {} unless params_json.is_a?(Hash)
-    run_tool(tool_name, params_json, body_str, method: :post)
+    rest_tool(tool_name, params_json, body_str, :post)
   end
 
   # ---------------------------------------------------------------------------
@@ -767,6 +825,7 @@ class DiscourseAiConnect < Sinatra::Base
       auth = AuthMiddleware.require_bearer(request)
       halt 401, auth.to_json if auth[:error]
 
+      @ai_auth = auth # 1.4.0: the audit row's member + client
       halt 403, json_error('user_blocked', message: 'User is blocked from API access') if DB.user_blocked?(auth[:uid])
 
       required_scope = settings.module_registry.tool_required_scope(tool_name)
@@ -787,6 +846,93 @@ class DiscourseAiConnect < Sinatra::Base
       has_error = result.is_a?(Hash) && result.key?(:error)
       status tool_error_status(result[:error]) if has_error
       { success: !has_error, data: result }.to_json
+    end
+
+    # 1.4.0: one tool call with its audit row (channel rest / mcp). run_tool's halts are caught here, so the caller gets
+    # [status, body string, parsed body, audit id] whichever way the call ended. Calls without a valid token write no row.
+    def tool_call_outcome(tool_name, args, body_str, method, channel)
+      @ai_auth = nil
+      result = nil
+      st = nil
+      payload = catch(:halt) do
+        result = run_tool(tool_name, args, body_str, method: method)
+        st = response.status
+        :done
+      end
+      unless payload == :done
+        case payload
+        when Array
+          st = payload[0].is_a?(Integer) ? payload[0] : response.status
+          headers payload[1] if payload.size == 3 && payload[1].is_a?(Hash)
+          result = payload.last
+        when Integer
+          st = payload
+          result = ''
+        else
+          st = response.status
+          result = payload
+        end
+      end
+      result = result.join if result.is_a?(Array)
+      result = result.to_s
+      parsed = begin
+        JSON.parse(result)
+      rescue JSON::ParserError
+        {}
+      end
+      parsed = {} unless parsed.is_a?(Hash)
+      aid = ''
+      if @ai_auth
+        code = parsed['error'] || (parsed['data'].is_a?(Hash) ? parsed['data']['error'] : nil) || parsed['code']
+        aid = McpStore.record(uid: @ai_auth[:uid], client_id: @ai_auth[:client_id], channel: channel, tool: tool_name, status: st,
+                              code: st == 202 ? nil : code, conf_id: parsed['confirmation_id'])
+      end
+      [st, result, parsed, aid]
+    end
+
+    def rest_tool(tool_name, args, body_str, method)
+      st, out, _parsed, aid = tool_call_outcome(tool_name, args, body_str, method, 'rest')
+      headers 'X-Servio-Audit-Id' => aid unless aid.empty?
+      status st
+      out
+    end
+
+    # ToolGateway (MCP): the REST tool path on this request, channel mcp. Never decides permissions itself.
+    def gateway_tool_call(tool_name, args, channel)
+      st, _out, parsed, aid = tool_call_outcome(tool_name, args, @mcp_raw_body.to_s, :post, channel)
+      hdrs = response.headers.to_h.select { |k, _| k.to_s.match?(/\A(x-servio-|retry-after)/i) }
+      response.status = 200
+      { status: st, body: parsed, headers: hdrs, audit_id: aid }
+    end
+
+    # The MCP endpoint's token check: the REST path's own Bearer check (Authorization header only).
+    def gateway_authenticate
+      auth = AuthMiddleware.require_bearer(request)
+      return { error: auth[:error] } if auth[:error]
+
+      auth
+    end
+
+    def gateway_admin?(uid)
+      DiscourseUsers.admin?(uid)
+    rescue StandardError
+      false
+    end
+
+    def mcp_endpoint
+      raw = request.body.read.to_s
+      request.body.rewind
+      @mcp_raw_body = raw
+      server = McpServer.new(app: self, registry: settings.module_registry, version: PLUGIN_VERSION)
+      st, hdrs, out = server.handle(request.env, raw)
+      headers hdrs
+      status st
+      out
+    end
+
+    def discovery_doc(doc)
+      headers 'Cache-Control' => 'public, max-age=300', 'Access-Control-Allow-Origin' => '*'
+      JSON.generate(doc)
     end
 
     # The confirmation-v2 request headers + the runtime signature (verified once per request).

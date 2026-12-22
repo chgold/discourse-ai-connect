@@ -2,7 +2,7 @@
 
 # name: discourse-ai-connect
 # about: Lets AI agents (Claude, ChatGPT, Gemini, etc.) search and read your Discourse forum with OAuth 2.0, as the user who approved them.
-# version: 1.3.0
+# version: 1.4.0
 # authors: Chen Gold-Tovi (chgold)
 # url: https://github.com/chgold/discourse-ai-connect
 # required_version: 2.7.0
@@ -52,6 +52,9 @@ after_initialize do
     get  '/ai-actions/grant-request'       => 'proxy#ai_actions_grant_request'
     post '/ai-actions/grant-request'       => 'proxy#ai_actions_grant_request_decide'
     get  '/ai-actions/admin'               => 'proxy#ai_actions_admin'
+    # 1.4.0: Approved apps (n8n and other OAuth clients) + the MCP address — administrators
+    get  '/ai-apps'                        => 'proxy#ai_apps'
+    post '/ai-apps'                        => 'proxy#ai_apps_action'
     post '/ai-actions/admin'               => 'proxy#ai_actions_admin_action'
 
     # Bridge -> Discourse (shared secret, loopback): site settings + the member's rights for the confirmation flow,

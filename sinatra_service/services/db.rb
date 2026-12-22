@@ -199,12 +199,13 @@ module DB
 
     normalized = normalize_client_id(client_id)
     return nil if normalized.nil? || normalized.empty?
-    all = conn.exec("SELECT * FROM ai_clients").to_a
+    # 1.4.0: Approved apps (app-) and Client ID Metadata Document rows (cimd-) match exactly only.
+    all = conn.exec("SELECT * FROM ai_clients WHERE client_id NOT LIKE 'app-%' AND client_id NOT LIKE 'cimd-%'").to_a
     all.find { |r| normalize_client_id(r['client_id']) == normalized }
   end
 
   def self.list_clients
-    conn.exec("SELECT client_id, client_name FROM ai_clients ORDER BY id ASC").to_a
+    conn.exec("SELECT client_id, client_name FROM ai_clients WHERE client_id NOT LIKE 'app-%' AND client_id NOT LIKE 'cimd-%' ORDER BY id ASC").to_a
   end
 
   def self.registered_clients_map
