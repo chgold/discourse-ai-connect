@@ -196,10 +196,12 @@ async function consent(clientId, redirectUri, scope, { approve = true } = {}) {
     r = await rpc(T, 'tools/list');
     const names = ((r.json && r.json.result.tools) || []).map(t => t.name);
     check('tools/list: member read + write tools incl. deletePost (confirmation)', names.includes('discourse.createTopic') && names.includes('discourse.deletePost'), names.length + ' ' + names.slice(0, 6).join(','));
-    r = await rpc(T, 'tools/call', { name: 'discourse.createTopic', arguments: { title: 'MCP 1.4.0 regression topic ' + login, raw: 'Fixture of the MCP 1.4.0 regression — it deletes nothing.', category_id: 1 } });
-    const created = r.json && r.json.result && r.json.result.structuredContent;
-    const postId = created && (created.post_id || created.id);
-    check('createTopic over MCP (own fixture post)', r.json && r.json.result && r.json.result.isError === false && postId, r.text.slice(0, 300));
+    // the member's own topic, written as the member through Discourse's API (the Pro createTopic refuses a member's very
+    // first post on purpose — first_post_guard)
+    r = await req('POST', DAPI + '/posts.json', { headers: Object.assign({}, APIH, { 'Api-Username': login }, JSONH),
+        body: JSON.stringify({ title: 'MCP 1.4.0 regression topic ' + login, raw: 'Fixture of the MCP 1.4.0 regression — it deletes nothing.', category: 1 }) });
+    const postId = r.json && r.json.id;
+    check('fixture: the member\'s own topic', r.status === 200 && postId > 0, r.status + ' ' + r.text.slice(0, 200));
     r = await rpc(T, 'tools/call', { name: 'discourse.deletePost', arguments: { post_id: postId } });
     const sc = (r.json && r.json.result && r.json.result.structuredContent) || {};
     check('deletePost over MCP → NOT DONE, pending_confirmation, confirm_url on this host', sc.status === 'pending_confirmation' && String(sc.confirm_url || '').startsWith(ORIGIN) && r.json.result.isError === false, r.text.slice(0, 300));
